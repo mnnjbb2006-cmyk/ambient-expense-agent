@@ -13,3 +13,5 @@ services:
         value: "false"
       - key: GEMINI_API_KEY
         sync: false
+      - key: ALLOW_ORIGINS
+        value: "https://ambient-expense-agent-ec8r.onrender.com"
