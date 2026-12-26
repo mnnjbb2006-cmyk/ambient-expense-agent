@@ -58,7 +58,13 @@ def parse_expense_event(raw: str | bytes | dict[str, Any]) -> Expense:
     if "data" not in event:
         raise ValueError("Expense event must contain a 'data' key.")
     payload = _decode_data(event["data"])
-    return Expense.model_validate(payload)
+    return Expense.model_validate(
+        {
+            key: payload[key]
+            for key in ("amount", "submitter", "category", "description", "date")
+            if key in payload
+        }
+    )
 
 
 def _load_event(raw: str | bytes | dict[str, Any]) -> Any:

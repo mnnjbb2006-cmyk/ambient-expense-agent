@@ -33,9 +33,11 @@ from .models import (
     Expense,
     ExpenseOutcome,
     ReviewedExpense,
+    RiskReview,
 )
 from .parsing import parse_approval_response, parse_expense_event
 from .risk import generate_risk_review
+from .security import detect_prompt_injection, scrub_personal_data
 
 load_dotenv()
 
@@ -59,9 +61,95 @@ def parse_expense(node_input: str):
             output=outcome.model_dump(mode="json"),
             actions=EventActions(route="invalid"),
         )
+    # Scrub before the validated expense is emitted into workflow events so raw
+    # personal data never reaches downstream logs or telemetry.
+    scrubbed_description, redacted_categories = scrub_personal_data(
+        expense.description
+    )
+    if redacted_categories:
+        expense = expense.model_copy(
+            update={
+                "description": scrubbed_description,
+                "redacted_categories": redacted_categories,
+            }
+        )
     return Event(
         output=expense.model_dump(mode="json"),
         actions=EventActions(route="valid"),
+    )
+
+
+@node(name="security_checkpoint")
+def security_checkpoint(node_input: Expense):
+    """Redact personal data and stop prompt-injection attempts before review."""
+    original = node_input
+    scrubbed_description, redacted_categories = scrub_personal_data(
+        original.description
+    )
+    categories = list(
+        dict.fromkeys([*original.redacted_categories, *redacted_categories])
+    )
+    signals = detect_prompt_injection(original.description)
+    expense = original.model_copy(
+        update={
+            "description": scrubbed_description,
+            "redacted_categories": categories,
+            "security_event": bool(signals),
+            "security_signals": signals,
+        }
+    )
+    route = "security_event" if signals else "clean"
+    return Event(
+        output=expense.model_dump(mode="json"),
+        actions=EventActions(route=route),
+    )
+
+
+@node(name="flag_security_event")
+def flag_security_event(ctx: Context, node_input: Expense):
+    """Escalate a prompt-injection attempt straight to a human, skipping the LLM."""
+    expense = node_input
+    signals = ", ".join(expense.security_signals) or "unknown"
+    redacted = ", ".join(expense.redacted_categories) or "none"
+    risk = RiskReview(
+        risk_level="high",
+        risk_factors=[f"Prompt-injection security event detected ({signals})"],
+        summary=(
+            "Security event: the description contained instructions attempting "
+            "to manipulate approval rules. Routed directly to human review "
+            "without calling the model."
+        ),
+    )
+    alert = (
+        f"Security event: expense from {expense.submitter} for "
+        f"${expense.amount:.2f} ({expense.category}) flagged for prompt "
+        f"injection ({signals}); redacted={redacted}; model skipped; "
+        "human review required."
+    )
+    logger.warning(alert)
+    alerted = AlertedExpense(expense=expense, risk=risk, alert=alert)
+    event_entry = {
+        "event": "prompt_injection",
+        "security_event": True,
+        "submitter": expense.submitter,
+        "amount": expense.amount,
+        "category": expense.category,
+        "date": expense.date,
+        "redacted_categories": expense.redacted_categories,
+        "security_signals": expense.security_signals,
+        "action": "routed_to_human_without_model",
+    }
+    return Event(
+        output=alerted.model_dump(mode="json"),
+        actions=EventActions(
+            state_delta={
+                "last_security_event": event_entry,
+                "security_events": [
+                    *ctx.state.get("security_events", []),
+                    event_entry,
+                ],
+            }
+        ),
     )
 
 
@@ -91,6 +179,9 @@ def auto_approve(node_input: Expense):
             f"${AUTO_APPROVE_THRESHOLD_USD:.2f} auto-approval threshold."
         ),
         expense=expense,
+        redacted_categories=expense.redacted_categories,
+        security_event=expense.security_event,
+        security_signals=expense.security_signals,
     )
     return Event(output=outcome.model_dump(mode="json"))
 
@@ -127,11 +218,13 @@ async def human_decision(ctx: Context, node_input: AlertedExpense):
         expense = node_input.expense
         risk = node_input.risk
         factors = "\n".join(f"- {factor}" for factor in risk.risk_factors) or "- none"
+        redacted = ", ".join(expense.redacted_categories) or "none"
         message = (
             f"ALERT: {node_input.alert}\n"
             f"Expense: ${expense.amount:.2f} for {expense.category} by "
             f"{expense.submitter} on {expense.date}\n"
             f"Description: {expense.description}\n"
+            f"Redacted categories: {redacted}\n"
             f"Risk level: {risk.risk_level}\n"
             f"Risk factors:\n{factors}\n"
             f"Summary: {risk.summary}\n\n"
@@ -142,10 +235,15 @@ async def human_decision(ctx: Context, node_input: AlertedExpense):
 
     decision, note = parse_approval_response(ctx.resume_inputs[APPROVAL_INTERRUPT_ID])
     status = "approved" if decision == "approved" else "rejected"
+    review_context = (
+        "a prompt-injection security event"
+        if node_input.expense.security_event
+        else "risk review"
+    )
     reason = (
-        "Human reviewer approved the expense after risk review."
+        f"Human reviewer approved the expense after {review_context}."
         if decision == "approved"
-        else "Human reviewer rejected the expense after risk review."
+        else f"Human reviewer rejected the expense after {review_context}."
     )
     if note:
         reason = f"{reason} Note: {note}"
@@ -156,6 +254,9 @@ async def human_decision(ctx: Context, node_input: AlertedExpense):
         expense=node_input.expense,
         risk=node_input.risk,
         alert=node_input.alert,
+        redacted_categories=node_input.expense.redacted_categories,
+        security_event=node_input.expense.security_event,
+        security_signals=node_input.expense.security_signals,
     )
     yield Event(
         output=outcome.model_dump(mode="json"),
@@ -168,6 +269,10 @@ def record_outcome(ctx: Context, node_input: ExpenseOutcome):
     """Persist the outcome in session state and emit the user-facing result."""
     entry = node_input.model_dump(mode="json")
     history = [*ctx.state.get("expense_outcomes", []), entry]
+    state_delta: dict[str, object] = {
+        "expense_outcomes": history,
+        "last_expense_outcome": entry,
+    }
     message = _format_outcome(node_input)
     logger.info("Recorded expense outcome: %s", entry)
     yield Event(
@@ -175,12 +280,7 @@ def record_outcome(ctx: Context, node_input: ExpenseOutcome):
             role="model",
             parts=[types.Part(text=message)],
         ),
-        actions=EventActions(
-            state_delta={
-                "expense_outcomes": history,
-                "last_expense_outcome": entry,
-            }
-        ),
+        actions=EventActions(state_delta=state_delta),
     )
     yield Event(output=entry)
 
@@ -210,7 +310,14 @@ root_agent = Workflow(
     ),
     edges=[
         (START, parse_expense),
-        (parse_expense, {"valid": route_by_amount, "invalid": record_outcome}),
+        (parse_expense, {"valid": security_checkpoint, "invalid": record_outcome}),
+        (
+            security_checkpoint,
+            {
+                "clean": route_by_amount,
+                "security_event": flag_security_event,
+            },
+        ),
         (
             route_by_amount,
             {"auto_approve": auto_approve, "needs_review": assess_risk},
@@ -218,6 +325,7 @@ root_agent = Workflow(
         (auto_approve, record_outcome),
         (assess_risk, raise_alert),
         (raise_alert, human_decision),
+        (flag_security_event, human_decision),
         (
             human_decision,
             {"approved": record_outcome, "rejected": record_outcome},

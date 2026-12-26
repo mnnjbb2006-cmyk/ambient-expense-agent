@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+RedactionCategory = Literal["ssn", "credit_card"]
+
 
 class Expense(BaseModel):
     """An expense report extracted from an incoming event."""
@@ -15,6 +17,18 @@ class Expense(BaseModel):
     category: str = Field(min_length=1, description="Expense category.")
     description: str = Field(min_length=1, description="What the expense was for.")
     date: str = Field(min_length=1, description="Expense date (ISO format preferred).")
+    redacted_categories: list[RedactionCategory] = Field(
+        default_factory=list,
+        description="Personal-data categories removed from the description.",
+    )
+    security_event: bool = Field(
+        default=False,
+        description="Whether prompt injection was detected in the description.",
+    )
+    security_signals: list[str] = Field(
+        default_factory=list,
+        description="Names of prompt-injection signals that triggered review.",
+    )
 
 
 class RiskReview(BaseModel):
@@ -45,3 +59,6 @@ class ExpenseOutcome(BaseModel):
     expense: Expense | None = None
     risk: RiskReview | None = None
     alert: str | None = None
+    redacted_categories: list[RedactionCategory] = Field(default_factory=list)
+    security_event: bool = False
+    security_signals: list[str] = Field(default_factory=list)
