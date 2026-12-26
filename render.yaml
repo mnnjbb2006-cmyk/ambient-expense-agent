@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: ambient-expense-agent
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: GOOGLE_GENAI_USE_ENTERPRISE
+        value: "false"
+      - key: GEMINI_API_KEY
+        sync: false
