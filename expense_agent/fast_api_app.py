@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import contextlib
+import json
+import logging
 import os
 from collections.abc import AsyncIterator
 
 from a2a.server.tasks import InMemoryTaskStore
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from google.adk.cli.fast_api import get_fast_api_app
 from google.adk.runners import Runner
 
@@ -26,6 +28,13 @@ from expense_agent.app_utils import services
 from expense_agent.app_utils.a2a import attach_a2a_routes
 
 load_dotenv()
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger(__name__)
+
 allow_origins = (
     os.getenv("ALLOW_ORIGINS", "").split(",") if os.getenv("ALLOW_ORIGINS") else None
 )
@@ -37,6 +46,20 @@ otel_to_cloud = False
 os.environ.setdefault("OTEL_TRACES_SAMPLER", "always_on")
 
 AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TRIGGER_OIDC_AUDIENCE = os.getenv("TRIGGER_OIDC_AUDIENCE") or None
+
+
+def _normalize_subscription_name(subscription: str) -> str:
+    """Reduce ``projects/p/subscriptions/name`` to ``name``."""
+    normalized = subscription.strip().rstrip("/")
+    if not normalized:
+        return subscription
+    return normalized.rsplit("/", 1)[-1] or normalized
+
+
+async def _allow_local_trigger(request: Request) -> None:
+    """Allow local trigger requests when OIDC authentication is not configured."""
+    return None
 
 
 @contextlib.asynccontextmanager
@@ -64,19 +87,60 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app: FastAPI = get_fast_api_app(
     agents_dir=AGENT_DIR,
-    web=True,
+    web=False,
     artifact_service_uri=services.ARTIFACT_SERVICE_URI,
     allow_origins=allow_origins,
     session_service_uri=services.SESSION_SERVICE_URI,
     otel_to_cloud=otel_to_cloud,
+    trigger_sources=["pubsub"],
+    trigger_oidc_audience=TRIGGER_OIDC_AUDIENCE,
+    trigger_auth_verifier=(
+        None if TRIGGER_OIDC_AUDIENCE else _allow_local_trigger
+    ),
     lifespan=lifespan,
 )
 app.title = "ambient-expense-agent"
 app.description = "API for interacting with the Agent ambient-expense-agent"
 
 
+@app.middleware("http")
+async def normalize_pubsub_subscription(request: Request, call_next):
+    """Normalize Pub/Sub subscription paths before the trigger handler runs.
+
+    Pub/Sub push requests include the fully-qualified subscription resource
+    (``projects/.../subscriptions/NAME``), which ADK uses as the session
+    ``user_id``. Keeping only ``NAME`` makes session records readable.
+    """
+    if (
+        request.method == "POST"
+        and request.url.path.endswith("/trigger/pubsub")
+    ):
+        body = await request.body()
+        if body:
+            try:
+                payload = json.loads(body)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                payload = None
+            if isinstance(payload, dict):
+                subscription = payload.get("subscription")
+                if isinstance(subscription, str) and "/" in subscription:
+                    short_name = _normalize_subscription_name(subscription)
+                    logger.info(
+                        "Normalizing Pub/Sub subscription %s to %s",
+                        subscription,
+                        short_name,
+                    )
+                    payload["subscription"] = short_name
+                    request._body = json.dumps(payload).encode("utf-8")
+    return await call_next(request)
+
+
 # Main execution
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "8080")),
+    )
